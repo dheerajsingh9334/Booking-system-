@@ -1,0 +1,109 @@
+ARCHITECTURE NOTES — StayFinder Booking System
+================================================
+
+1. HOW WE PREVENT OVERLAPPING BOOKINGS
+---------------------------------------
+
+When a user creates a booking, two checks run before the booking is saved:
+
+Check A — Host-blocked dates (PropertyAvailability)
+  The system queries PropertyAvailability to see if the host has manually
+  blocked the requested date range. If any blocked period overlaps with
+  the requested [startDate, endDate], the booking is rejected (409).
+
+  Query logic:
+    startTime < requestedEnd  AND  endTime > requestedStart
+
+Check B — Capacity overlap (existing confirmed bookings)
+  The system aggregates the total booked capacity from all CONFIRMED
+  bookings whose dates overlap the requested range:
+
+    SUM(capacity) WHERE status = CONFIRMED
+                  AND startDate < requestedEnd
+                  AND endDate   > requestedStart
+
+  It then computes:
+    remainingCapacity = property.capacity - usedCapacity
+
+  If the requested capacity exceeds remainingCapacity, the booking is
+  rejected (409 — "Not enough rooms available").
+
+Only after both checks pass is the booking created with status PENDING.
+
+
+2. WHAT HAPPENS IF TWO USERS BOOK AT THE SAME TIME (Race Condition)
+--------------------------------------------------------------------
+
+Current behavior:
+  Both requests run the capacity check independently. Because there is
+  no database-level lock, it is possible for both to see enough capacity
+  and both bookings get created. This is a classic read-check-then-write
+  race condition.
+
+  In practice the window is very small and unlikely for low-traffic apps,
+  but it can happen under load.
+
+How to fix it (not yet implemented):
+
+  Option 1 — Pessimistic locking (recommended for MongoDB)
+    Use a MongoDB transaction. Inside a single transaction:
+      1. Read the aggregate capacity.
+      2. If capacity is available, create the booking.
+      3. Commit.
+    MongoDB transactions serialize conflicting writes, so the second
+    request will see the first booking and correctly reject if capacity
+    is full.
+
+  Option 2 — Optimistic concurrency with a version field
+    Add a "version" or "lastBookedAt" field on the property. After the
+    capacity check, attempt to update the property with a condition on
+    the old version. If someone else booked in between, the update fails
+    and the request is retried or rejected.
+
+  Option 3 — Distributed lock (Redis)
+    Acquire a short-lived lock keyed by propertyId + date range. Only one
+    request at a time can hold the lock and proceed with booking.
+
+
+3. HOW TO SCALE THIS SYSTEM IN THE FUTURE
+-------------------------------------------
+
+a) Horizontal scaling of the API
+   - The Express server is stateless (JWT auth, no sessions). Run multiple
+     instances behind a load balancer (Nginx, AWS ALB, etc.).
+   - Use PM2 cluster mode or container orchestration (Docker + Kubernetes).
+
+b) Database scaling
+   - MongoDB Atlas provides auto-scaling, read replicas, and sharding.
+   - Add indexes on frequently queried fields:
+       Booking: (propertyId, status, startDate, endDate)
+       Property: (city, status, price)
+   - For heavy read loads, use read replicas for search/listing queries.
+
+c) Caching
+   - Cache property listings and search results in Redis (TTL-based).
+   - Cache user sessions / token blacklists in Redis.
+
+d) Search
+   - The AI-powered search already uses Pinecone (vector database).
+   - For text search at scale, consider Elasticsearch or MongoDB Atlas Search.
+
+e) Background jobs
+   - Currently using node-cron (in-process). Move to a job queue like
+     BullMQ (backed by Redis) for reliability and multi-instance safety.
+   - This prevents duplicate cron execution across multiple API instances.
+
+f) Event-driven architecture
+   - The app already uses an in-process EventEmitter for booking events.
+   - At scale, replace with a message broker (RabbitMQ, Kafka, or AWS SQS)
+     so events survive process restarts and can be consumed by separate
+     microservices (notifications, analytics, etc.).
+
+g) Rate limiting & security
+   - Add rate limiting middleware (express-rate-limit + Redis store).
+   - Add request validation (zod or joi) on all endpoints.
+
+h) Monitoring
+   - Add structured logging (pino / winston).
+   - Use APM tools (Datadog, New Relic) for performance monitoring.
+   - Set up health-check alerts on the /health endpoint.
